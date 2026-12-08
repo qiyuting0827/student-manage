@@ -1937,7 +1937,7 @@ var ART = (function () {
 /* =========================================================
    CORE · 工具函数、存储、数据模型（多班级）、示例数据、查询与统计
    ========================================================= */
-var VERSION = '2.12.10';
+var VERSION = '2.13.0';
 var STORE_KEY = 'bzr-workbench-v2';
 /* 旧版本的数据：v1.1 班主任工作台（单个班）、任课教师工作台。第一次打开 v2.0 时自动接过来，旧数据原样保留 */
 var LEGACY_KEYS = ['bzr-workbench-v1', 'rk-workbench-v1'];
@@ -8050,7 +8050,7 @@ function renderSetBody() {
   } else if (SetP.sec === 'data') {
     var size = 0; try { size = (Store.get(STORE_KEY) || '').length; } catch (e) { }
     var days = st.lastBackup ? Math.floor((Date.now() - st.lastBackup) / 86400000) : null;
-    h += '<div class="panel set-sec"><div class="panel-title">数据与备份</div><div class="panel-sub">所有数据只保存在这台设备的浏览器里；换设备、清理浏览器数据前，请用下面的云端同步留一份。</div>' +
+    h += '<div class="panel set-sec"><div class="panel-title">数据与备份</div><div class="panel-sub">数据保存在这台设备的浏览器里，并自动加密同步到云端；换设备时输入同步码即可自动恢复。</div>' +
       '<div class="info-grid" style="margin-bottom:16px"><div class="k">当前数据</div><div>' + S.classes.length + ' 个班 · ' + allStudents().length + ' 名学生 · ' + Object.keys(S.tt).length + ' 格课表 · ' + S.exams.length + ' 场考试 · ' + S.points.length + ' 条点评' + (hrCls() ? ' · ' + Object.keys(S.attendance).length + ' 天考勤 · ' + S.records.length + ' 条成长记录' : '') + '</div>' +
       '<div class="k">占用空间</div><div class="num">' + (size / 1024).toFixed(1) + ' KB</div>' +
       '<div class="k">存储状态</div><div>' + (Store.ok() ? '正常' : '<span class="dn">浏览器禁止了本地存储，关闭页面后数据会丢失</span>') + '</div></div>' +
@@ -8184,81 +8184,156 @@ UI.act['ai-test'] = function () {
 };
 /* 数据 */
 
-var syncTimer = null, syncBusy = false, syncQuiet = false;
-
-/* 云端同步（Netlify + Supabase）：数据用「同步码」派生密钥加密后存 Supabase */
-/* 本版修改：改用与「单词默写」同一个 Supabase 项目（该域名在用户网络可访问） */
+/* =========================================================
+   云端同步（全自动）
+   - 同步码单独保存在 localStorage，不会被云端数据覆盖
+   - 打开应用自动拉取；本机改动约 2 秒后自动加密上传
+   - 用 updated_at 做乐观锁，冲突时按时间新旧取舍
+   ========================================================= */
 var SUPABASE_URL = 'https://ruscbaukapxxlzwburre.supabase.co';
 var SUPABASE_KEY = 'sb_publishable_XSUF6UfFcymamNqBdJwWkQ_YPieFolG';
-var SUPABASE_OLD_URL = 'https://msokovolvvxgtzlccpim.supabase.co';
-var SUPABASE_OLD_KEY = 'sb_publishable_8DoVAMeL3IvLJSRwceKnZg_py5chG8h';
-/* 本版修改：同步中转改为 Cloudflare Worker（Netlify 额度已暂停） */
 var SYNC_FN_FIXED = 'https://lz-sync.pages.dev';
+var SYNC_META_KEY = 'bzr-workbench-sync-v1';
+var SYNC_PULL_MS = 45000;
+var SYNC_PUSH_DELAY = 1800;
+
+var syncTimer = null, syncPullTimer = null, syncFocusTimer = null, syncRetryTimer = null;
+var syncBusy = false, syncApplying = false, syncQuiet = false, syncQueued = false;
+var syncReady = false, syncStarted = false;
+var syncState = 'idle', syncError = '';
+var syncMetaCache = null, syncKeyCache = null;
+
 function syncProxyBase() {
   var h = location.hostname;
   if (location.protocol !== 'https:') return '';
   if (h === 'localhost' || h === '127.0.0.1') return '';
   return SYNC_FN_FIXED;
 }
-function syncCfg() {
-  if (!S.settings.sync) S.settings.sync = { url: SUPABASE_URL, key: SUPABASE_KEY, code: '', auto: false, last: 0 };
-  var c = S.settings.sync;
-  var pb = syncProxyBase();
-  if (pb) c.url = pb;
-  else if (!c.url || c.url === SUPABASE_OLD_URL) c.url = SUPABASE_URL;
-  if (!c.key || c.key === SUPABASE_OLD_KEY) c.key = SUPABASE_KEY;
-  if (c.code === undefined) c.code = '';
-  if (c.auto === undefined) c.auto = false;
-  if (c.last === undefined) c.last = 0;
-  return c;
+function syncAvailable() {
+  return !!(window.crypto && window.crypto.subtle) &&
+    (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1');
 }
+function syncNormalizeCode(v) { return String(v == null ? '' : v).toLowerCase().replace(/[^a-z0-9]/g, ''); }
+/* 25 位同步码，去掉容易看错的 0/o/1/l/i */
+function syncCodeNew() {
+  var a = 'abcdefghjkmnpqrstuvwxyz23456789', s = '', buf = null;
+  try { buf = new Uint8Array(25); crypto.getRandomValues(buf); } catch (e) { }
+  for (var i = 0; i < 25; i++) {
+    var n = buf ? buf[i] : Math.floor(Math.random() * 256);
+    s += a.charAt(n % a.length);
+  }
+  return s;
+}
+function syncCodeFmt(code) { return String(code || '').replace(/(.{5})/g, '$1 ').trim(); }
+
+function syncHasData() {
+  if (!S || !S.settings || !S.settings.onboarded) return false;
+  return !!((S.classes && S.classes.length) || (S.exams && S.exams.length) ||
+    (S.points && S.points.length) || (S.records && S.records.length) ||
+    (S.tt && Object.keys(S.tt).length));
+}
+function syncScore(d) {
+  if (!d) return 0;
+  var n = (d.classes || []).length * 4;
+  (d.classes || []).forEach(function (c) { n += ((c.students || []).length) * 3; });
+  n += (d.exams || []).length * 5 + (d.points || []).length + (d.records || []).length * 2 + (d.hw || []).length;
+  n += Object.keys(d.tt || {}).length + Object.keys(d.attendance || {}).length * 2;
+  return n;
+}
+
+function syncMetaSave(m) {
+  if (!m) return;
+  syncMetaCache = m;
+  Store.set(SYNC_META_KEY, JSON.stringify(m));
+}
+function syncMeta() {
+  if (syncMetaCache) return syncMetaCache;
+  var m = null;
+  try { m = JSON.parse(Store.get(SYNC_META_KEY) || 'null'); } catch (e) { }
+  if (!m || typeof m !== 'object') m = {};
+  m.code = syncNormalizeCode(m.code);
+  if (!m.migrated) {
+    m.migrated = true;
+    var old = S && S.settings && S.settings.sync;
+    if (!m.code && old && old.code) {
+      m.code = syncNormalizeCode(old.code);
+      m.lastAt = +(old.last || 0);
+      if (m.code) m.dirty = true;
+    }
+  }
+  if (!m.lastAt || isNaN(+m.lastAt)) m.lastAt = 0;
+  if (!m.localAt || isNaN(+m.localAt)) m.localAt = 0;
+  if (m.serverAt === undefined) m.serverAt = '';
+  if (m.dirty === undefined) m.dirty = false;
+  syncMetaCache = m;
+  syncMetaSave(m);
+  return m;
+}
+function syncEnsureCode() {
+  var m = syncMeta();
+  if (m.code) return true;
+  if (!syncHasData()) return false;
+  m.code = syncCodeNew();
+  m.dirty = true;
+  m.localAt = Date.now();
+  m.migrated = true;
+  syncMetaSave(m);
+  return true;
+}
+
 function syncBase() {
-  var c = syncCfg();
-  if (!c.url || !c.key) throw new Error('请先填 Supabase 地址和 anon key');
-  return c.url.replace(/\/+$/, '');
+  var pb = syncProxyBase();
+  return (pb || SUPABASE_URL).replace(/\/+$/, '');
 }
-function syncReq(method, path, body) {
-  var c = syncCfg();
+function syncReq(method, path, body, prefer) {
   var h = {
-    'apikey': c.key,
-    'Authorization': 'Bearer ' + c.key,
+    'apikey': SUPABASE_KEY,
+    'Authorization': 'Bearer ' + SUPABASE_KEY,
     'Content-Type': 'application/json'
   };
-  if (method !== 'GET') h['Prefer'] = 'resolution=merge-duplicates,return=minimal';
+  if (method !== 'GET' && method !== 'HEAD') h['Prefer'] = prefer || 'return=minimal';
   var base = syncBase();
   var isProxy = /\/\.netlify\/functions\/sync$/.test(base) || /\.(workers|pages)\.dev(\/.*)?$/.test(base);
-  var url = isProxy
-    ? base + '?p=' + encodeURIComponent(path)
-    : base + path;
+  var url = isProxy ? base + '?p=' + encodeURIComponent(path) : base + path;
   return fetch(url, {
-    method: method, headers: h, body: body ? JSON.stringify(body) : undefined
+    method: method,
+    headers: h,
+    body: body === undefined ? undefined : JSON.stringify(body)
   }).catch(function (e) {
-    /* 本版修改：网络层失败给出可读提示，方便区分「没建表」和「连不上」 */
-    var m = (e && e.message) || String(e);
-    throw new Error('连不上 ' + syncBase() + '：' + m + ' —— 多半是这台设备的网络访问不了 supabase.co，或地址填错。可以先用手机热点试一次。');
+    var err = new Error('连不上同步服务：' + ((e && e.message) || e));
+    err.network = true;
+    throw err;
   }).then(function (r) {
     return r.text().then(function (t) {
       var j = null; try { j = JSON.parse(t); } catch (e) { }
-      if (!r.ok) throw new Error((j && (j.message || j.hint || j.error_description)) || ('HTTP ' + r.status));
-      return j;
+      if (!r.ok) {
+        var err = new Error((j && (j.message || j.hint || j.error_description)) || ('HTTP ' + r.status));
+        err.status = r.status;
+        err.code = j && j.code;
+        throw err;
+      }
+      return j === null ? [] : j;
     });
   });
 }
-
-/* 8 位同步码，去掉容易看错的 0/o/1/l/i */
-function syncCodeNew() {
-  var a = 'abcdefghjkmnpqrstuvwxyz23456789', s = '';
-  for (var i = 0; i < 8; i++) s += a.charAt(Math.floor(Math.random() * a.length));
-  return s;
+function syncFetchRow(m) {
+  return syncReq('GET', '/rest/v1/sync?code=eq.' + encodeURIComponent(m.code) + '&select=payload,updated_at')
+    .then(function (rows) { return rows && rows[0] ? rows[0] : null; });
 }
+
 function syncKeyOf(code) {
+  code = syncNormalizeCode(code);
+  if (syncKeyCache && syncKeyCache.code === code) return syncKeyCache.p;
   var enc = new TextEncoder();
-  return crypto.subtle.importKey('raw', enc.encode(String(code)), 'PBKDF2', false, ['deriveKey'])
+  var p = crypto.subtle.importKey('raw', enc.encode(code), 'PBKDF2', false, ['deriveKey'])
     .then(function (base) {
       return crypto.subtle.deriveKey(
         { name: 'PBKDF2', salt: enc.encode('lezhituoguan-sync-v1'), iterations: 120000, hash: 'SHA-256' },
         base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
     });
+  syncKeyCache = { code: code, p: p };
+  p.catch(function () { if (syncKeyCache && syncKeyCache.p === p) syncKeyCache = null; });
+  return p;
 }
 function b64(buf) {
   var b = new Uint8Array(buf), s = '';
@@ -8270,17 +8345,17 @@ function b64d(str) {
   for (var i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
   return b;
 }
-function syncEnc(text) {
-  var code = syncCfg().code;
-  if (!code) return Promise.reject(new Error('请先设置同步码'));
+function syncEnc(text, code) {
+  code = syncNormalizeCode(code || syncMeta().code);
+  if (!code) return Promise.reject(new Error('还没有同步码'));
   return syncKeyOf(code).then(function (k) {
     var iv = crypto.getRandomValues(new Uint8Array(12));
     return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, k, new TextEncoder().encode(text))
       .then(function (ct) { return JSON.stringify({ iv: b64(iv), ct: b64(ct) }); });
   });
 }
-function syncDec(str) {
-  var code = syncCfg().code;
+function syncDec(str, code) {
+  code = syncNormalizeCode(code || syncMeta().code);
   return syncKeyOf(code).then(function (k) {
     var o = JSON.parse(str);
     return crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(o.iv) }, k, b64d(o.ct))
@@ -8288,99 +8363,340 @@ function syncDec(str) {
   });
 }
 
-function syncPush(silent) {
-  if (syncBusy) return Promise.resolve();
-  syncBusy = true;
-  var c = syncCfg();
-  var payload = JSON.stringify({ app: 'lezhituoguan', v: VERSION, at: Date.now(), data: S });
-  return syncEnc(payload).then(function (enc) {
-    return syncReq('POST', '/rest/v1/sync?on_conflict=code', [{ code: c.code, payload: enc }]);
-  }).then(function () {
-    c.last = Date.now();
-    syncQuiet = true; save(true); syncQuiet = false;
-    if (window.UI) {
-      if (!silent) UI.toast('已上传到云端');
-      var st = document.getElementById('syncStat');
-      if (st) st.textContent = '上次同步：' + fmtTime(c.last) + '（' + (payload.length / 1024).toFixed(0) + ' KB）';
-    }
-  }).catch(function (e) {
-    if (window.UI && !silent) UI.toast('上传失败：' + e.message, 4200);
-    if (window.UI && /does not exist|schema cache|relation/i.test(e.message)) syncSqlModal();
-    throw e;
-  }).then(function (r) { syncBusy = false; return r; }, function (e) { syncBusy = false; throw e; });
+function syncErrText(e) {
+  var m = (e && e.message) || String(e);
+  if (e && e.network) return '连不上同步服务，稍后自动重试';
+  if (/42501|permission denied/i.test(m)) return '云端同步表没有权限';
+  if (/does not exist|schema cache|relation/i.test(m)) return '云端同步表还没建好';
+  if (/operation-specific|decrypt|AES|atob|Uint8Array/i.test(m)) return '同步码不正确，或云端数据损坏';
+  if (/duplicate key|23505/i.test(m)) return '同步冲突，正在处理';
+  return m.length > 48 ? m.slice(0, 48) + '…' : m;
+}
+function syncStatusText() {
+  var m = syncMeta();
+  if (!syncAvailable()) return ['#b45309', '当前打开方式不支持加密同步，请用 https 地址打开'];
+  if (!m.code) return ['#9aa3af', '还没有同步码：录入数据后会自动生成'];
+  if (syncState === 'error') return ['#dc2626', '自动同步失败：' + (syncError || '稍后自动重试')];
+  if (syncState === 'syncing') return ['#2563eb', '正在自动同步…'];
+  if (syncState === 'dirty') return ['#d97706', '本机有改动，稍后自动上传…'];
+  if (syncState === 'off') return ['#9aa3af', '自动同步未开启'];
+  if (syncState === 'synced' || m.lastAt) return ['#16a34a', '已自动同步' + (m.lastAt ? ' · ' + fmtTime(m.lastAt) : '')];
+  return ['#9aa3af', '等待同步'];
+}
+function syncRenderStat() {
+  var el = document.getElementById('syncStat'); if (!el) return;
+  var s = syncStatusText();
+  el.innerHTML = '<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:' + s[0] + ';margin-right:7px;vertical-align:1px"></span>' + esc(s[1]);
+  el.title = syncError || '';
+}
+function syncSetStatus(state, msg) {
+  syncState = state;
+  if (msg !== undefined) syncError = msg || '';
+  syncRenderStat();
 }
 
-function syncApplyText(txt) {
-  var j; try { j = JSON.parse(txt); } catch (e) { throw new Error('云端数据不是合法 JSON'); }
-  var d = j && j.data ? j.data : j;
-  S = migrate(d); save(true);
-  UI.toast('已从云端恢复'); UI.go('class');
-}
-
-function syncPull() {
-  var c = syncCfg();
-  if (!c.code) { UI.toast('请先填同步码'); return; }
-  UI.confirm('从云端恢复', '会用云端的数据覆盖这台设备上的全部数据，确定吗？<br>建议先导出一次本地备份。', '覆盖并恢复', function () {
-    syncReq('GET', '/rest/v1/sync?code=eq.' + encodeURIComponent(c.code) + '&select=payload,updated_at')
+function syncWrite(m, enc, attempt) {
+  var nowIso = new Date().toISOString();
+  var req;
+  if (!m.serverAt) {
+    req = syncReq('POST', '/rest/v1/sync', [{ code: m.code, payload: enc, updated_at: nowIso }], 'return=representation')
       .then(function (rows) {
-        if (!rows || !rows.length) throw new Error('没有找到这个同步码，先在第一台设备上传一次');
-        return syncDec(rows[0].payload);
-      })
-      .then(syncApplyText)
-      .catch(function (e) { UI.toast('恢复失败：' + e.message, 4200); });
+        if (!rows || !rows.length) throw new Error('云端没有返回写入结果');
+        return rows[0];
+      });
+  } else {
+    req = syncReq('PATCH',
+      '/rest/v1/sync?code=eq.' + encodeURIComponent(m.code) + '&updated_at=eq.' + encodeURIComponent(m.serverAt) + '&select=updated_at',
+      { payload: enc, updated_at: nowIso }, 'return=representation')
+      .then(function (rows) {
+        if (!rows || !rows.length) {
+          var e = new Error('云端已被其他设备更新');
+          e.syncConflict = true;
+          throw e;
+        }
+        return rows[0];
+      });
+  }
+  return req.then(function (row) {
+    m.serverAt = row.updated_at || nowIso;
+    syncMetaSave(m);
+  }).catch(function (e) {
+    if (e.syncConflict || e.status === 409 || e.code === '23505') return syncRecover(m, enc, attempt);
+    throw e;
+  });
+}
+function syncRecover(m, enc, attempt) {
+  return syncFetchRow(m).then(function (row) {
+    if (!row) {
+      m.serverAt = '';
+      syncMetaSave(m);
+      return syncWrite(m, enc, attempt + 1);
+    }
+    var remoteAt = Date.parse(row.updated_at) || 0;
+    if (m.dirty && (m.localAt || 0) > remoteAt && attempt < 1) {
+      m.serverAt = row.updated_at;
+      syncMetaSave(m);
+      return syncWrite(m, enc, attempt + 1);
+    }
+    return syncApplyRow(m, row, false);
+  });
+}
+function syncApplyRow(m, row, toast) {
+  return syncDec(row.payload, m.code).then(function (txt) {
+    var j = null; try { j = JSON.parse(txt); } catch (e) { }
+    var d = j && j.data ? j.data : j;
+    if (!d || !d.settings) throw new Error('云端数据为空');
+    var page = window.UI ? UI.page : 'class';
+    var opts = window.UI ? UI.opts : null;
+    syncApplying = true;
+    try {
+      S = migrate(d);
+      save(true);
+    } finally {
+      syncApplying = false;
+    }
+    m.serverAt = row.updated_at;
+    m.lastAt = Date.now();
+    m.dirty = false;
+    syncMetaSave(m);
+    if (window.UI && S.settings.onboarded) {
+      UI.shell();
+      UI.go(UI.pages[page] ? page : 'class', opts);
+      if (toast) UI.toast('已自动载入云端最新数据');
+    }
+    syncSetStatus('synced');
+    return true;
+  });
+}
+
+function syncPush(reason, force) {
+  var m = syncMeta();
+  if (!m.code || !syncAvailable() || syncApplying) return Promise.resolve();
+  if (GUARD && GUARD.isRO()) return Promise.resolve();
+  if (!syncReady && !force) { syncQueued = true; return Promise.resolve(); }
+  if (syncBusy) { syncQueued = true; return Promise.resolve(); }
+  var payload = JSON.stringify({ app: 'lezhituoguan', v: VERSION, at: Date.now(), data: S });
+  var pushAt = m.localAt || 0;
+  syncBusy = true;
+  syncSetStatus('syncing');
+  return syncEnc(payload, m.code).then(function (enc) {
+    return syncWrite(m, enc, 0);
+  }).then(function () {
+    m.lastAt = Date.now();
+    m.failed = 0;
+    if ((m.localAt || 0) === pushAt) m.dirty = false;
+    else { m.dirty = true; syncQueued = true; }
+    syncMetaSave(m);
+    syncSetStatus('synced');
+  }).catch(function (e) {
+    m.failed = (m.failed || 0) + 1;
+    syncMetaSave(m);
+    syncSetStatus('error', syncErrText(e));
+    syncRetry();
+  }).then(function () {
+    syncBusy = false;
+    if (syncQueued) { syncQueued = false; setTimeout(function () { syncPush('queued', true); }, 400); }
+  }, function () { syncBusy = false; });
+}
+
+function syncInitial() {
+  var m = syncMeta();
+  if (!m.code || !syncAvailable()) { syncSetStatus('off'); return Promise.resolve(); }
+  syncSetStatus('syncing');
+  return syncFetchRow(m).then(function (row) {
+    syncReady = true;
+    if (!row) {
+      m.serverAt = '';
+      m.dirty = true;
+      m.localAt = m.localAt || Date.now();
+      syncMetaSave(m);
+      return syncPush('initial-create', true);
+    }
+    var remoteAt = Date.parse(row.updated_at) || 0;
+    if (m.forcePull) {
+      m.forcePull = false;
+      syncMetaSave(m);
+      return syncApplyRow(m, row, true);
+    }
+    if (m.serverAt && m.serverAt === row.updated_at) {
+      if (m.dirty) return syncPush('initial-dirty', true);
+      syncSetStatus('synced');
+      return;
+    }
+    if (m.dirty && m.localAt && remoteAt < m.localAt) return syncPush('initial-local', true);
+    if (m.lastAt && remoteAt > m.lastAt + 5000) return syncApplyRow(m, row, true);
+    if (!syncHasData()) return syncApplyRow(m, row, true);
+    return syncDec(row.payload, m.code).then(function (txt) {
+      var j = null; try { j = JSON.parse(txt); } catch (e) { }
+      var remote = j && j.data ? j.data : j;
+      var ls = syncScore(S), rs = syncScore(remote);
+      if (rs > ls) return syncApplyRow(m, row, true);
+      if (ls > rs) return syncPush('initial-local-bigger', true);
+      return syncApplyRow(m, row, false);
+    });
+  }).catch(function (e) {
+    syncReady = true;
+    syncSetStatus('error', syncErrText(e));
+    syncRetry();
+  });
+}
+
+function syncPull(opts) {
+  opts = opts || {};
+  var m = syncMeta();
+  if (!m.code || !syncAvailable() || syncApplying) return Promise.resolve();
+  if (GUARD && GUARD.isRO()) return Promise.resolve();
+  var ae = document.activeElement;
+  if (!opts.force && ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) {
+    clearTimeout(syncFocusTimer);
+    syncFocusTimer = setTimeout(function () { syncPull({}); }, 8000);
+    return Promise.resolve();
+  }
+  if (syncBusy) return Promise.resolve();
+  return syncFetchRow(m).then(function (row) {
+    if (!row) {
+      if (syncHasData()) {
+        m.dirty = true;
+        m.localAt = m.localAt || Date.now();
+        syncMetaSave(m);
+        return syncPush('no-remote');
+      }
+      return;
+    }
+    var remoteAt = Date.parse(row.updated_at) || 0;
+    if (!m.dirty && m.serverAt === row.updated_at) { syncSetStatus('synced'); return; }
+    if (m.dirty && (m.localAt || 0) > remoteAt) return syncPush('local-newer');
+    if (!m.dirty && m.lastAt && remoteAt <= m.lastAt + 2000) { syncSetStatus('synced'); return; }
+    return syncApplyRow(m, row, false);
+  }).catch(function (e) {
+    syncSetStatus('error', syncErrText(e));
+    syncRetry();
+  });
+}
+
+function syncSchedulePull() {
+  clearTimeout(syncPullTimer);
+  syncPullTimer = setTimeout(function () {
+    syncPullTimer = null;
+    if (document.visibilityState === 'visible') syncPull({});
+    syncSchedulePull();
+  }, SYNC_PULL_MS);
+}
+function syncRetry(delay) {
+  clearTimeout(syncRetryTimer);
+  syncRetryTimer = setTimeout(function () {
+    var m = syncMeta();
+    if (!m.code || !syncAvailable() || (GUARD && GUARD.isRO())) return;
+    if (m.dirty) syncPush('retry', true); else syncPull({ force: true });
+  }, delay || 20000);
+}
+function syncBindEvents() {
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') { syncPull({}); syncSchedulePull(); }
+  });
+  window.addEventListener('online', function () { syncPull({}); });
+  window.addEventListener('focus', function () { syncPull({}); });
+}
+function syncStart() {
+  var m = syncMeta();
+  if (!syncStarted) { syncStarted = true; syncBindEvents(); }
+  if (GUARD && GUARD.isRO()) { syncSetStatus('off'); return; }
+  var created = false;
+  if (!m.code) created = syncEnsureCode();
+  if (created && window.UI) {
+    setTimeout(function () { UI.toast('已自动开启云同步，同步码在「设置 → 数据与备份」里查看', 5200); }, 600);
+    if (UI.page === 'settings') setTimeout(renderSetBody, 120);
+  }
+  if (!m.code) { syncReady = true; syncSetStatus('off'); return; }
+  if (syncReady) return;
+  syncInitial().then(function () {
+    if (syncQueued) { syncQueued = false; syncPush('queued', true); }
+    syncSchedulePull();
   });
 }
 
 function syncPanelHTML() {
-  var c = syncCfg();
-  return '<div class="panel set-sec"><div class="panel-title">云端同步</div>' +
-    '<div class="panel-sub">把整份数据加密后存到云端，换手机、换电脑输入同一个同步码就能恢复。同步码只存在设备上，忘了就找不回来。</div>' +
+  var m = syncMeta();
+  var head = '<div class="panel set-sec"><div class="panel-title">云端同步</div>';
+  if (!syncAvailable()) {
+    return head + '<div class="panel-sub">当前打开方式不支持加密同步。请用 https 地址打开（GitHub Pages 或安装到桌面的 App），同步会自动进行。</div><div class="hint" id="syncStat" style="margin-top:8px"></div></div>';
+  }
+  if (!m.code) {
+    setTimeout(syncRenderStat, 0);
+    return head + '<div class="panel-sub">第一次录入数据后会自动生成同步码并上传。换设备时，在下面粘贴原来的同步码即可自动恢复。</div>' +
+      '<div class="field"><label>连接已有同步码</label><div style="display:flex;gap:8px"><input class="inp" id="syncNewCode" placeholder="8–25 位字母数字" autocomplete="off" style="flex:1"><button class="btn btn-dark" data-act="sync-connect">连接</button></div><div class="hint">连接后会自动从云端恢复，之后一直自动同步，不需要手动操作。</div></div>' +
+      '<div class="hint" id="syncStat" style="margin-top:8px"></div></div>';
+  }
+  setTimeout(syncRenderStat, 0);
+  return head + '<div class="panel-sub">自动同步已开启：本机每次改动会自动加密上传；打开应用、回到前台或网络恢复时，会自动拉取云端最新数据。不需要手动点按钮。</div>' +
+    '<div class="field"><label>同步码</label><div style="display:flex;gap:8px"><input class="inp" id="syncCodeShow" readonly value="' + esc(syncCodeFmt(m.code)) + '" style="flex:1;font-family:ui-monospace,Consolas,monospace;letter-spacing:.5px"><button class="btn btn-light" data-act="sync-copy">复制</button></div><div class="hint">同步码也是解密密钥。换设备时输入同一个码即可；忘了就找不回来。</div></div>' +
+    '<div class="hint" id="syncStat" style="margin-top:8px"></div>' +
+    '<div class="hint" style="margin-top:6px">同步失败会自动重试；数据始终保存在本机，不影响正常使用。</div></div>';
+}
 
-    '<div class="field"><label>同步码</label><div style="display:flex;gap:8px"><input class="inp" data-inp="sync-code" placeholder="8 位字母数字" value="' + esc(c.code) + '" style="flex:1"><button class="btn btn-light" data-act="sync-code-new">生成</button></div><div class="hint">多台设备填同一个同步码即可共用一份数据</div></div>' +
-    '<label class="chk" style="margin:6px 0 2px"><input type="checkbox" data-chg="sync-auto"' + (c.auto ? ' checked' : '') + '>每次保存后自动上传（只上传，不自动下载）</label>' +
-    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button class="btn btn-dark" data-act="sync-up">上传到云端</button><button class="btn btn-light" data-act="sync-down">从云端恢复</button><button class="btn btn-ghost" data-act="sync-test">测试连接</button><button class="btn btn-ghost" data-act="sync-sql">建表 SQL</button></div>' +
-    '<div class="hint" id="syncStat" style="margin-top:8px">' + (c.last ? '上次同步：' + fmtTime(c.last) : '还没有同步过') + '</div></div>';
-}
-UI.inp['sync-code'] = function (el) { syncCfg().code = el.value.trim().toLowerCase(); save(); };
-/* 本版修改：同步自检 —— 表缺失时直接给出建表 SQL */
-var SYNC_SQL = 'create table if not exists public.sync (\n  code text primary key,\n  payload text not null,\n  updated_at timestamptz not null default now()\n);\n\nalter table public.sync enable row level security;\n\ngrant usage on schema public to anon, authenticated;\ngrant select, insert, update on public.sync to anon, authenticated;\n\ndrop policy if exists sync_read on public.sync;\ndrop policy if exists sync_insert on public.sync;\ndrop policy if exists sync_update on public.sync;\n\ncreate policy sync_read on public.sync for select using (true);\ncreate policy sync_insert on public.sync for insert with check (true);\ncreate policy sync_update on public.sync for update using (true);';
-function syncSqlModal() {
-  UI.modal({ title: 'Supabase 建表 SQL', wide: true,
-    body: '<div class="panel-sub" style="margin:-2px 0 10px">在 Supabase 项目的 SQL Editor 里执行一次，就能建好同步用的表和权限。</div>' +
-      '<textarea class="ta" id="syncSqlBox" rows="16" style="font-family:ui-monospace,Consolas,monospace;font-size:12.5px">' + esc(SYNC_SQL) + '</textarea>' +
-      '<div class="hint" style="margin-top:8px">执行后点「测试连接」，提示「同步表已就绪」就可以上传了。</div>',
-    foot: '<button class="btn btn-light" data-act="modal-close">关闭</button><button class="btn btn-dark" data-act="sync-sql-copy">复制 SQL</button>' });
-}
-UI.act['sync-sql'] = syncSqlModal;
-UI.act['sync-sql-copy'] = function () {
-  var t = document.getElementById('syncSqlBox'); if (!t) return;
-  t.select();
-  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t.value).then(function () { UI.toast('SQL 已复制'); }, function () { UI.toast('请长按选中后复制'); });
-  else UI.toast('请长按选中后复制');
-};
-UI.act['sync-test'] = function () {
-  syncReq('GET', '/rest/v1/sync?select=code&limit=1').then(function () {
-    UI.toast('同步表已就绪，可以上传了');
-  }).catch(function (e) {
-    if (/does not exist|schema cache|relation/i.test(e.message)) { UI.toast('还没建表，正在打开 SQL', 3200); syncSqlModal(); }
-    else UI.toast('连接失败：' + e.message, 4200);
-  });
+UI.act['sync-copy'] = function () {
+  var m = syncMeta(); if (!m.code) return;
+  var fallback = function () {
+    var el = document.getElementById('syncCodeShow');
+    if (el) { el.focus(); el.select(); try { document.execCommand('copy'); UI.toast('同步码已复制'); } catch (e) { UI.toast('请长按选中后复制'); } }
+    else UI.toast('同步码：' + m.code, 6000);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(m.code).then(function () { UI.toast('同步码已复制'); }, fallback);
+  else fallback();
 };
 
-UI.act['sync-code-new'] = function () {
-  var c = syncCfg(); c.code = syncCodeNew(); save();
-  var el = document.querySelector('[data-inp="sync-code"]'); if (el) el.value = c.code;
-  UI.toast('已生成同步码：' + c.code + '（请记下来）', 5000);
+UI.act['sync-connect'] = function () {
+  var el = document.getElementById('syncNewCode');
+  var code = syncNormalizeCode(el && el.value);
+  if (code.length < 8) { UI.toast('同步码至少 8 位'); if (el) el.focus(); return; }
+  var run = function () {
+    UI.toast('正在连接云端…');
+    syncReq('GET', '/rest/v1/sync?code=eq.' + encodeURIComponent(code) + '&select=payload,updated_at')
+      .then(function (rows) {
+        if (!rows || !rows.length) throw new Error('这个同步码在云端还没有数据');
+        return syncDec(rows[0].payload, code);
+      })
+      .then(function () {
+        var m = syncMeta();
+        m.code = code;
+        m.lastAt = 0;
+        m.serverAt = '';
+        m.dirty = false;
+        m.localAt = Date.now();
+        m.forcePull = true;
+        m.failed = 0;
+        syncMetaSave(m);
+        syncKeyCache = null;
+        syncReady = false;
+        if (!syncStarted) syncStart();
+        else syncInitial().then(function () { syncSchedulePull(); });
+        if (UI.page === 'settings') setTimeout(renderSetBody, 80);
+      })
+      .catch(function (e) { UI.toast('连接失败：' + syncErrText(e), 4600); });
+  };
+  if (syncHasData()) {
+    UI.confirm('连接已有同步码', '连接后会自动用云端的整份数据覆盖这台设备上的数据，确定吗？', '连接并自动恢复', run);
+  } else run();
 };
-UI.chg['sync-auto'] = function (el) { syncCfg().auto = el.checked; save(); UI.toast(el.checked ? '已开启自动上传' : '已关闭自动上传'); };
-UI.act['sync-up'] = function () { syncPush(false).catch(function () { }); };
-UI.act['sync-down'] = syncPull;
+
 window.SYNC_AUTO = function () {
-  if (syncQuiet) return;
-  var c = syncCfg();
-  if (!c.auto || !c.code || !c.url || !c.key) return;
+  if (syncQuiet || syncApplying || !S) return;
+  if (GUARD && GUARD.isRO()) return;
+  var m = syncMeta(), created = false;
+  if (!m.code) {
+    if (!syncEnsureCode()) return;
+    m = syncMeta();
+    created = true;
+  }
+  m.dirty = true;
+  m.localAt = Date.now();
+  syncMetaSave(m);
+  syncSetStatus(syncReady ? 'dirty' : 'idle');
+  if (created && window.UI && UI.page === 'settings') setTimeout(renderSetBody, 120);
+  if (created && syncReady) syncSchedulePull();
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(function () { syncPush(true).catch(function () { }); }, 8000);
+  if (!syncReady || !syncAvailable()) return;
+  syncTimer = setTimeout(function () { syncPush('auto'); }, SYNC_PUSH_DELAY);
 };
 
 UI.act['backup'] = function () {
@@ -8469,6 +8785,8 @@ UI.act['w-go'] = function () {
   save(true);
   var w = $('#welcome'); w.style.transition = 'opacity .3s'; w.style.opacity = '0'; setTimeout(function () { w.remove(); }, 300);
   UI.shell(); UI.go('class');
+  /* 本版新增：完成引导后立刻自动建同步码并上传，不需要用户点任何同步按钮 */
+  syncStart();
 };
 
 function boot() {
@@ -8485,6 +8803,8 @@ function boot() {
     delete S.from; save(true);
     if (msg) setTimeout(function () { UI.toast(msg, 6000); }, 900);
   }
+  /* 本版新增：自动同步在后台启动，失败不打断使用 */
+  syncStart();
   if (!Store.ok()) setTimeout(function () { UI.toast('浏览器禁止了本地存储，关闭页面前请到设置里导出备份'); }, 800);
 }
 window.addEventListener('hashchange', function () {
